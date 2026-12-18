@@ -1,0 +1,26 @@
+{
+  "name": "relic-racer",
+  "version": "1.0.0",
+  "description": "Endless temple-run style racing game for the browser",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "npx --yes http-server -c-1 -p 8080 ."
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pranitkothari/racing-arcade.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/pranitkothari/racing-arcade/issues"
+  },
+  "homepage": "https://github.com/pranitkothari/racing-arcade#readme",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "three": "^0.187.0"
+  },
+  "type": "module",
+  "private": true
+}
