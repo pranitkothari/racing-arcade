@@ -6,14 +6,21 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { makeSky, SUN_DIR, FOG_COLOR } from './sky.js';
 import { makeGlowTexture } from './textures.js';
-import { Track, laneX, HALF } from './track.js';
+import { Track, laneX, HALF, LANE_W } from './track.js';
 import { Car, PAINTS } from './car.js';
 import { Particles, Dust } from './particles.js';
 import { Sfx } from './audio.js';
+import { Tilt } from './tilt.js';
 
 // ---------------------------------------------------------------- constants
 const GRAVITY = -26;
 const JUMP_V = 9.6;
+const AIR_JUMP_V = 8.8; // second jump, usable once per airtime (also rescues a short fall)
+const HOLD_GRAVITY = 0.5; // gravity scale while rising with jump held -> higher, longer jumps
+const HOLD_MAX = 0.32; // seconds of hold boost
+const MIN_HOLD = 0.1; // a quick tap still gets a little boost
+const COYOTE = 0.14; // grace period to jump after rolling off an edge
+const BUFFER = 0.16; // jump pressed just before landing fires on touchdown
 const NITRO_TIME = 3.6;
 const speedAt = (d) => 30 + 38 * (1 - Math.exp(-d / 7000));
 const $ = (id) => document.getElementById(id);
@@ -72,6 +79,7 @@ scene.add(car.root);
 const particles = new Particles(scene, glowTex);
 const dust = new Dust(scene, glowTex);
 const sfx = new Sfx();
+const tilt = new Tilt();
 
 // ---------------------------------------------------------------- post-processing
 const FinalShader = {
@@ -195,6 +203,7 @@ function resetRun() {
     seg: track.get(0), s: 12, lane: 1, x: 0, prevX: 0, latVel: 0, y: 0, vy: 0, grounded: true, falling: false,
     v: 0, dist: 0, coins: 0, bonus: 0, nitro: 0, nitroT: 0, pendingTurn: false, inWindow: false, combo: 0,
     comboT: 0, deadT: 0, crashSpin: new THREE.Vector3(), deathKind: '',
+    held: false, airT: 0, airJumps: 1, buffer: 0, fallT: 0,
   });
   visOffset.set(0, 0, 0);
   heading = camYaw = P.seg.yaw;
@@ -224,16 +233,13 @@ function onAction(a) {
       return;
     }
     const nl = Math.max(0, Math.min(2, P.lane + dir));
+    if (tilt.enabled) return; // tilt steers; swipes only turn
     if (nl === P.lane) { shake = Math.max(shake, 0.15); return; }
     P.lane = nl;
     sfx.lane();
   } else if (a === 'up' || a === 'start') {
-    if (P.grounded && !P.falling) {
-      P.vy = JUMP_V;
-      P.grounded = false;
-      sfx.jump();
-      emitWheelDust(10);
-    }
+    P.held = true;
+    tryJump();
   } else if (a === 'down') {
     if (P.nitro >= 1 && P.nitroT <= 0) {
       P.nitro = 0;
@@ -245,6 +251,38 @@ function onAction(a) {
       P.vy = Math.min(P.vy, -16);
     }
   }
+}
+
+function releaseJump() { if (P) P.held = false; }
+
+function groundJump() {
+  P.vy = JUMP_V;
+  P.grounded = false;
+  P.falling = false;
+  P.airT = 0;
+  P.airJumps = 1;
+  P.buffer = 0;
+  sfx.jump();
+  emitWheelDust(10);
+}
+
+function tryJump() {
+  if (P.grounded && !P.falling) return groundJump();
+  if (P.falling && P.fallT < COYOTE) return groundJump();
+  if (P.airJumps > 0 && (!P.falling || P.y > -1.4)) {
+    // Double jump: also pulls you back out of a chasm if you react quickly.
+    P.vy = AIR_JUMP_V + Math.max(0, -P.y) * 3.5;
+    P.falling = false;
+    P.airJumps = 0;
+    P.airT = 0;
+    P.buffer = 0;
+    sfx.jump();
+    sfx.tone(990, 0.12, 'triangle', 0.12, 330);
+    worldPos(P.seg, P.s, P.x, P.y + 0.2, _v);
+    particles.emit(_v, 34, 0x7fe0ff, { speed: 7, life: 0.45, size: 0.6, gravity: 0, spread: 1, up: -0.2 });
+    return;
+  }
+  P.buffer = BUFFER;
 }
 
 const _v = new THREE.Vector3(), _w = new THREE.Vector3();
@@ -334,8 +372,17 @@ function stepPlay(dt) {
     return crash('wall');
   }
 
-  // Lateral motion.
-  const tx = laneX(P.lane);
+  // Lateral motion: lanes from swipes/keys, or continuous tilt steering
+  // with a gentle magnet toward lane centres so pickups stay easy to hit.
+  let tx = laneX(P.lane);
+  if (tilt.enabled) {
+    tx = tilt.steer() * LANE_W * 1.08;
+    const nearest = Math.max(0, Math.min(2, Math.round(tx / LANE_W + 1)));
+    const lx = laneX(nearest);
+    if (Math.abs(tx - lx) < 1.1) tx += (lx - tx) * 0.55;
+    tx = Math.max(-LANE_W, Math.min(LANE_W, tx));
+    P.lane = nearest;
+  }
   P.prevX = P.x;
   P.x += (tx - P.x) * (1 - Math.exp(-dt * 13));
   P.latVel = (P.x - P.prevX) / Math.max(dt, 1e-4);
@@ -343,25 +390,41 @@ function stepPlay(dt) {
   // Vertical motion & gaps.
   const cur = P.seg;
   const overGap = cur.gaps.some((g) => P.s > g.s0 + 0.6 && P.s < g.s1 - 0.6);
+  P.buffer -= dt;
   if (!P.grounded) {
-    P.vy += GRAVITY * dt;
+    P.airT += dt;
+    let g = GRAVITY;
+    if (P.vy > 0 && (P.held || P.airT < MIN_HOLD) && P.airT < HOLD_MAX) g *= HOLD_GRAVITY;
+    else if (P.vy < 0) g *= 1.12;
+    P.vy += g * dt;
     P.y += P.vy * dt;
-    if (P.y <= 0 && !P.falling) {
+    // Came up short and hit the far edge of a chasm.
+    if (P.y < -0.35 && !overGap && !nitroOn) {
+      P.falling = false;
+      return crash('ledge');
+    }
+    if (P.y <= 0 && P.vy <= 0 && !P.falling) {
       if (overGap && !nitroOn) {
         P.falling = true;
+        P.fallT = 0;
       } else {
         P.y = 0;
         if (P.vy < -6) { bounceV = P.vy * 0.04; sfx.land(); emitWheelDust(14); shake = Math.max(shake, 0.25); }
         P.vy = 0;
         P.grounded = true;
+        P.airJumps = 1;
+        if (P.buffer > 0) groundJump();
       }
     }
   } else if (overGap && !nitroOn) {
     P.grounded = false;
     P.falling = true;
+    P.fallT = 0;
+    P.airT = 1;
     P.vy = 0;
   }
   if (P.falling) {
+    P.fallT += dt;
     P.v *= Math.exp(-dt * 0.8);
     if (P.y < -2.5) return crash('fall');
   }
@@ -573,6 +636,7 @@ function startGame() {
   sfx.unlock();
   resetRun();
   P.v = speedAt(0) * 0.6;
+  if (tilt.enabled) tilt.calibrate();
   state = 'play';
   show(null);
   $('hud').classList.add('show');
@@ -590,6 +654,7 @@ function pauseGame() {
 }
 function resumeGame() {
   if (state !== 'paused') return;
+  if (tilt.enabled) tilt.calibrate();
   state = 'play';
   show(null);
 }
@@ -603,7 +668,7 @@ function gameOver() {
   $('oBest').textContent = best.toLocaleString();
   $('oCoins').textContent = P.coins;
   $('oDist').textContent = `${Math.floor(P.dist)} m`;
-  $('oReason').textContent = P.deathKind === 'fall' ? 'Lost to the abyss' : P.deathKind === 'wall' ? 'Missed the turn' : 'Wrecked';
+  $('oReason').textContent = P.deathKind === 'fall' ? 'Lost to the abyss' : P.deathKind === 'wall' ? 'Missed the turn' : P.deathKind === 'ledge' ? 'Came up short' : 'Wrecked';
   $('oNew').style.display = isBest ? 'block' : 'none';
   sfx.engine(0, false, false);
   show('over');
@@ -623,6 +688,8 @@ const keymap = {
   ArrowUp: 'up', KeyW: 'up', Space: 'up', ArrowDown: 'down', KeyS: 'down', ShiftLeft: 'down', ShiftRight: 'down',
   KeyP: 'pause', Escape: 'pause', Enter: 'start',
 };
+const jumpKeys = new Set(['ArrowUp', 'KeyW', 'Space']);
+addEventListener('keyup', (e) => { if (jumpKeys.has(e.code)) releaseJump(); });
 addEventListener('keydown', (e) => {
   if (e.repeat) return;
   if (e.code === 'KeyM') { toggleMute(); return; }
@@ -638,7 +705,7 @@ addEventListener('keydown', (e) => {
 const surface = renderer.domElement;
 let sw = null;
 surface.addEventListener('pointerdown', (e) => {
-  sw = { x: e.clientX, y: e.clientY, id: e.pointerId, done: false };
+  sw = { x: e.clientX, y: e.clientY, id: e.pointerId, done: false, t: performance.now() };
   sfx.unlock();
 });
 surface.addEventListener('pointermove', (e) => {
@@ -650,8 +717,17 @@ surface.addEventListener('pointermove', (e) => {
   if (Math.abs(dx) > Math.abs(dy)) onAction(dx > 0 ? 'right' : 'left');
   else onAction(dy < 0 ? 'up' : 'down');
 });
-const endSwipe = () => { sw = null; };
-surface.addEventListener('pointerup', endSwipe);
+const endSwipe = () => { sw = null; releaseJump(); };
+surface.addEventListener('pointerup', (e) => {
+  // A quick tap anywhere jumps (great with tilt steering).
+  if (sw && !sw.done && e.pointerId === sw.id && performance.now() - sw.t < 280 && state === 'play') {
+    onAction('up');
+    releaseJump();
+    sw = null;
+    return;
+  }
+  endSwipe();
+});
 surface.addEventListener('pointercancel', endSwipe);
 document.addEventListener('touchmove', (e) => { if (e.target === surface) e.preventDefault(); }, { passive: false });
 document.addEventListener('gesturestart', (e) => e.preventDefault());
@@ -674,6 +750,38 @@ function toggleMute() {
   $('btnSound').textContent = `Sound: ${sfx.muted ? 'Off' : 'On'}`;
 }
 $('btnSound').addEventListener('click', toggleMute);
+
+// Tilt steering toggle (touch devices with motion sensors only).
+const btnTilt = $('btnTilt');
+const tiltLabel = () => { btnTilt.textContent = `Tilt: ${tilt.enabled ? 'On' : 'Off'}`; };
+if (isTouch && tilt.supported) {
+  btnTilt.style.display = '';
+  tiltLabel();
+  btnTilt.addEventListener('click', async () => {
+    sfx.unlock();
+    if (tilt.enabled) {
+      tilt.disable();
+      store.set('rr_tilt', '0');
+    } else {
+      btnTilt.textContent = 'Tilt: …';
+      const r = await tilt.enable();
+      if (r === 'ok') store.set('rr_tilt', '1');
+      else {
+        toast(r === 'denied' ? 'MOTION ACCESS DENIED' : 'NO MOTION SENSOR HERE', '#ff9a5a');
+        $('tiltNote').textContent = r === 'denied'
+          ? 'Allow Motion & Orientation access for this site, then try again.'
+          : 'This browser frame blocks motion sensors. Open the game from its own web address (https) to use tilt.';
+      }
+    }
+    tiltLabel();
+    updateHelp();
+  });
+  // Android grants without a prompt, so restore the saved choice silently.
+  // (iOS needs a tap for permission; there the silent attempt just fails and stays Off.)
+  if (store.get('rr_tilt', '0') === '1') {
+    tilt.enable().then(() => { tiltLabel(); updateHelp(); });
+  }
+}
 $('btnSound').textContent = `Sound: ${sfx.muted ? 'Off' : 'On'}`;
 
 // Paint picker.
@@ -695,12 +803,17 @@ PAINTS.forEach((p, i) => {
   sw$.appendChild(b);
 });
 $('paintName').textContent = PAINTS[paintIndex].name;
-$('controls').innerHTML = isTouch
-  ? '<b>Swipe ← →</b> lanes &amp; turns · <b>Swipe ↑</b> jump · <b>Swipe ↓</b> nitro'
-  : '<b>← →</b> / <b>A D</b> lanes &amp; turns · <b>↑ / Space</b> jump · <b>↓ / Shift</b> nitro · <b>P</b> pause · <b>M</b> mute';
-$('hint').innerHTML = isTouch
-  ? 'Swipe <b>left/right</b> to change lanes — and to <b>turn</b> at glowing gates.<br>Swipe <b>up</b> to jump gaps &amp; barriers.'
-  : '<b>← →</b> change lanes — and <b>turn</b> at glowing gates.<br><b>↑ / Space</b> jump gaps &amp; barriers. <b>↓</b> fires nitro.';
+function updateHelp() {
+  $('controls').innerHTML = isTouch
+    ? (tilt.enabled ? '<b>Tilt</b> to steer · <b>Swipe ← →</b> turn at gates' : '<b>Swipe ← →</b> lanes &amp; turns')
+      + ' · <b>Tap</b> or <b>swipe ↑</b> jump, again in the air to double jump · <b>Swipe ↓</b> nitro'
+    : '<b>← →</b> / <b>A D</b> lanes &amp; turns · <b>↑ / Space</b> jump (hold = higher, press again = double jump) · <b>↓ / Shift</b> nitro · <b>P</b> pause · <b>M</b> mute';
+  $('hint').innerHTML = isTouch
+    ? (tilt.enabled ? '<b>Tilt</b> the phone to steer. Swipe toward the arrow to <b>turn</b> at gates.' : 'Swipe <b>left/right</b> to change lanes — and to <b>turn</b> at glowing gates.')
+      + '<br><b>Tap</b> to jump, tap again mid-air to <b>double jump</b>.'
+    : '<b>← →</b> change lanes — and <b>turn</b> at glowing gates.<br><b>Space</b> jumps (hold for higher, tap again mid-air to <b>double jump</b>).';
+}
+updateHelp();
 
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseGame(); });
 
@@ -752,7 +865,7 @@ function frame(now) {
 }
 
 // Test/debug hook (read-only use by automated checks).
-window.__rr = { P, track, onAction, stepPlay, get state() { return state; } };
+window.__rr = { P, track, onAction, stepPlay, releaseJump, tilt, get state() { return state; } };
 
 // ---------------------------------------------------------------- boot
 applyQuality(qualityName);
